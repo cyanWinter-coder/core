@@ -442,6 +442,43 @@ describe('api: watch', () => {
     expect(dummy).toBe(1)
   })
 
+  it('stopping a pre watcher whose job is already queued does not run it', async () => {
+    const src = ref(0)
+    const cb = vi.fn()
+    const stop = watch(src, cb)
+
+    src.value++ // the watcher job is now queued for the next flush
+    stop() // stopped before the flush runs
+    await nextTick()
+
+    expect(cb).not.toHaveBeenCalled()
+  })
+
+  it('stopping a post watcher whose job is already queued does not run it', async () => {
+    const src = ref(0)
+    const cb = vi.fn()
+    const stop = watch(src, cb, { flush: 'post' })
+
+    src.value++ // queued as a post callback
+    stop()
+    await nextTick()
+
+    expect(cb).not.toHaveBeenCalled()
+  })
+
+  it('stopping a pending watchEffect does not run its queued job', async () => {
+    const src = ref(0)
+    const effect = vi.fn(() => src.value)
+    const stop = watchEffect(effect)
+    expect(effect).toHaveBeenCalledTimes(1)
+
+    src.value++ // queues the watchEffect job
+    stop()
+    await nextTick()
+
+    expect(effect).toHaveBeenCalledTimes(1)
+  })
+
   it('cleanup registration (effect)', async () => {
     const state = reactive({ count: 0 })
     const cleanup = vi.fn()
@@ -769,6 +806,34 @@ describe('api: watch', () => {
     expect(cb).not.toHaveBeenCalled()
     visible.value = false
     await nextTick()
+    expect(cb).not.toHaveBeenCalled()
+  })
+
+  it('a pending post watcher does not run after its component unmounts', async () => {
+    const src = ref(0)
+    const cb = vi.fn()
+    const Comp = {
+      setup() {
+        watch(src, cb, { flush: 'post' })
+      },
+      render() {},
+    }
+    const show = ref(true)
+    const App = {
+      render() {
+        return show.value ? h(Comp) : null
+      },
+    }
+    render(h(App), nodeOps.createElement('div'))
+    await nextTick()
+    expect(cb).not.toHaveBeenCalled()
+
+    // queue the post watcher, then unmount its owner in the same tick
+    src.value++
+    show.value = false
+    await nextTick()
+    await nextTick()
+
     expect(cb).not.toHaveBeenCalled()
   })
 

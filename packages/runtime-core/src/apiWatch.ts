@@ -222,7 +222,9 @@ function doWatch(
   if (flush === 'post') {
     baseWatchOptions.scheduler = (job: SchedulerJob) => {
       // mark the owner (or its absence) so a root mount can tell the watcher
-      // from its own post cbs. Set here as the first run queues a bound copy.
+      // from its own post cbs. Set here as the first run queues a bound copy,
+      // which doesn't carry the flags attached to the watcher's own job; give
+      // it the same owner so a flush skips it if the component unmounts first.
       job.i = instance
       queuePostRenderEffect(job, instance && instance.suspense)
     }
@@ -252,6 +254,25 @@ function doWatch(
         job.i = instance
       }
     }
+  }
+
+  // when the watcher's effect stops (explicit stop or component unmount), its
+  // scheduler job may already be queued for the current flush. Mark it as
+  // disposed so the scheduler never runs a pending job of a stopped watcher,
+  // even when the stop happens synchronously in the middle of a flush.
+  const stopJob = () => {
+    if (watcherJob) {
+      watcherJob.flags! |= SchedulerJobFlags.DISPOSED
+    }
+  }
+  if (baseWatchOptions.onStop) {
+    const prevOnStop = baseWatchOptions.onStop
+    baseWatchOptions.onStop = () => {
+      stopJob()
+      prevOnStop()
+    }
+  } else {
+    baseWatchOptions.onStop = stopJob
   }
 
   const watchHandle = baseWatch(source, cb, baseWatchOptions)

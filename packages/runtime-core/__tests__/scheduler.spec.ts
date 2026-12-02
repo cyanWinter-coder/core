@@ -579,7 +579,7 @@ describe('scheduler', () => {
     await nextTick()
   })
 
-  test('jobs can be re-queued after an error', async () => {
+  test('a throwing job does not stop the remaining jobs', async () => {
     const err = new Error('test')
     let shouldThrow = true
 
@@ -606,8 +606,9 @@ describe('scheduler', () => {
       `Unhandled error during execution of scheduler flush`,
     ).toHaveBeenWarned()
 
+    // the error is isolated to job1: job2 still runs in the same flush
     expect(job1).toHaveBeenCalledTimes(1)
-    expect(job2).toHaveBeenCalledTimes(0)
+    expect(job2).toHaveBeenCalledTimes(1)
 
     queueJob(job1)
     queueJob(job2)
@@ -615,7 +616,114 @@ describe('scheduler', () => {
     await nextTick()
 
     expect(job1).toHaveBeenCalledTimes(2)
-    expect(job2).toHaveBeenCalledTimes(1)
+    expect(job2).toHaveBeenCalledTimes(2)
+  })
+
+  test('a throwing post callback does not stop the remaining post callbacks', async () => {
+    const calls: string[] = []
+    const cb1 = vi.fn(() => {
+      calls.push('cb1')
+      throw new Error('boom')
+    })
+    const cb2 = vi.fn(() => calls.push('cb2'))
+    const cb3 = vi.fn(() => calls.push('cb3'))
+
+    queuePostFlushCb(cb1)
+    queuePostFlushCb(cb2)
+    queuePostFlushCb(cb3)
+
+    await expect(nextTick()).rejects.toThrow('boom')
+    // every callback still runs, in the order it was queued
+    expect(calls).toEqual(['cb1', 'cb2', 'cb3'])
+  })
+
+  test('errors in both the main queue and post queue do not stop the flush', async () => {
+    const calls: string[] = []
+    const job1 = vi.fn(() => {
+      calls.push('job1')
+      throw new Error('job boom')
+    })
+    const job2 = vi.fn(() => calls.push('job2'))
+    const cb1 = vi.fn(() => {
+      calls.push('cb1')
+      throw new Error('cb boom')
+    })
+    const cb2 = vi.fn(() => calls.push('cb2'))
+
+    queueJob(job1)
+    queueJob(job2)
+    queuePostFlushCb(cb1)
+    queuePostFlushCb(cb2)
+
+    // the first error (from the main queue) rejects the flush
+    await expect(nextTick()).rejects.toThrow('job boom')
+    // nothing is skipped: both queues drain completely, in flush order
+    expect(calls).toEqual(['job1', 'job2', 'cb1', 'cb2'])
+    expect(
+      `Unhandled error during execution of scheduler flush`,
+    ).toHaveBeenWarned()
+  })
+
+  test('the first error of a flush is the one nextTick rejects with', async () => {
+    const first = new Error('first')
+    const second = new Error('second')
+    queueJob(() => {
+      throw first
+    })
+    queueJob(() => {
+      throw second
+    })
+    await expect(nextTick()).rejects.toBe(first)
+    expect(
+      `Unhandled error during execution of scheduler flush`,
+    ).toHaveBeenWarned()
+  })
+
+  test('does not run jobs whose owner component has been unmounted', async () => {
+    const calls: string[] = []
+    const unmountedInstance = {
+      uid: 7,
+      isUnmounted: true,
+      type: {},
+    } as any
+
+    const mainJob: SchedulerJob = vi.fn(() => calls.push('main'))
+    mainJob.id = 7
+    mainJob.i = unmountedInstance
+
+    const postJob: SchedulerJob = vi.fn(() => calls.push('post'))
+    postJob.i = unmountedInstance
+
+    const preJob: SchedulerJob = vi.fn(() => calls.push('pre'))
+    preJob.flags = SchedulerJobFlags.PRE
+    preJob.id = 7
+    preJob.i = unmountedInstance
+
+    queueJob(mainJob)
+    queueJob(preJob)
+    queuePostFlushCb(postJob)
+
+    await nextTick()
+    expect(calls).toEqual([])
+  })
+
+  test('skips a pre job marked as disposed during a pre flush', async () => {
+    const calls: string[] = []
+    const preJob: SchedulerJob = vi.fn(() => calls.push('pre'))
+    preJob.flags = SchedulerJobFlags.PRE
+    queueJob(preJob)
+    // a parent update unmounts the owner and disposes the job before pre flush
+    const parent: SchedulerJob = vi.fn(() => {
+      preJob.flags! |= SchedulerJobFlags.DISPOSED
+      flushPreFlushCbs()
+      calls.push('parent')
+    })
+    parent.id = 1
+    preJob.id = 2
+    queueJob(parent)
+
+    await nextTick()
+    expect(calls).toEqual(['parent'])
   })
 
   test('should prevent self-triggering jobs by default', async () => {

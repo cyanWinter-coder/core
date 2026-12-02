@@ -175,6 +175,15 @@ export function flushPreFlushCbs(
       ) {
         continue
       }
+      if (
+        cb.flags! & SchedulerJobFlags.DISPOSED ||
+        isJobOfUnmountedComponent(cb)
+      ) {
+        queue.splice(i, 1)
+        i = instance ? i - 1 : flushIndex
+        cb.flags! &= ~SchedulerJobFlags.QUEUED
+        continue
+      }
       if (__DEV__ && checkRecursiveUpdates(seen!, cb)) {
         continue
       }
@@ -231,6 +240,11 @@ export function flushPostFlushCbs(
       seen = seen || new Map()
     }
 
+    // isolate errors per cb: a throwing callback (e.g. a watch callback) must
+    // not keep the remaining callbacks from running, and it must not leave the
+    // active queue in a state that skips the rest of the flush. The first
+    // error is rethrown after every callback has had a chance to run.
+    let error: unknown
     for (
       postFlushIndex = 0;
       postFlushIndex < activePostFlushCbs.length;
@@ -243,11 +257,21 @@ export function flushPostFlushCbs(
       if (cb.flags! & SchedulerJobFlags.ALLOW_RECURSE) {
         cb.flags! &= ~SchedulerJobFlags.QUEUED
       }
-      if (!(cb.flags! & SchedulerJobFlags.DISPOSED)) cb()
+      if (
+        !(cb.flags! & SchedulerJobFlags.DISPOSED) &&
+        !isJobOfUnmountedComponent(cb)
+      ) {
+        try {
+          cb()
+        } catch (err) {
+          if (error === undefined) error = err
+        }
+      }
       cb.flags! &= ~SchedulerJobFlags.QUEUED
     }
     activePostFlushCbs = null
     postFlushIndex = 0
+    if (error !== undefined) throw error
   }
 }
 
@@ -280,6 +304,15 @@ export function flushOnAppMount(fn: () => void, minUid?: number): void {
 const getId = (job: SchedulerJob): number =>
   job.id == null ? (job.flags! & SchedulerJobFlags.PRE ? -1 : Infinity) : job.id
 
+// A pending job whose owner component has been unmounted must not run. The
+// unmount path only marks the component's own update job as DISPOSED, so
+// watcher jobs of the same component are filtered here instead. A null `i`
+// marks a watcher without an owner (or one that outlived its owner).
+function isJobOfUnmountedComponent(job: SchedulerJob): boolean {
+  const instance = job.i
+  return !!instance && instance.isUnmounted
+}
+
 function flushJobs(seen?: CountMap) {
   if (__DEV__) {
     seen = seen || new Map()
@@ -294,21 +327,37 @@ function flushJobs(seen?: CountMap) {
     ? (job: SchedulerJob) => checkRecursiveUpdates(seen!, job)
     : NOOP
 
+  // The first error of the flush. Errors are isolated per job so the rest of
+  // the queue still runs; the first one is rethrown once the whole flush
+  // (main queue, post queue and any re-entrant flush) has drained, keeping
+  // the flush promise (and nextTick) rejecting with it.
+  let firstError: unknown
+
   try {
     for (flushIndex = 0; flushIndex < queue.length; flushIndex++) {
       const job = queue[flushIndex]
-      if (job && !(job.flags! & SchedulerJobFlags.DISPOSED)) {
+      if (
+        job &&
+        !(job.flags! & SchedulerJobFlags.DISPOSED) &&
+        !isJobOfUnmountedComponent(job)
+      ) {
         if (__DEV__ && check(job)) {
           continue
         }
         if (job.flags! & SchedulerJobFlags.ALLOW_RECURSE) {
           job.flags! &= ~SchedulerJobFlags.QUEUED
         }
-        callWithErrorHandling(
-          job,
-          job.i,
-          job.i ? ErrorCodes.COMPONENT_UPDATE : ErrorCodes.SCHEDULER,
-        )
+        try {
+          // callWithErrorHandling reports the error through errorCaptured /
+          // app.errorHandler and rethrows it in dev
+          callWithErrorHandling(
+            job,
+            job.i,
+            job.i ? ErrorCodes.COMPONENT_UPDATE : ErrorCodes.SCHEDULER,
+          )
+        } catch (err) {
+          if (firstError === undefined) firstError = err
+        }
         if (!(job.flags! & SchedulerJobFlags.ALLOW_RECURSE)) {
           job.flags! &= ~SchedulerJobFlags.QUEUED
         }
@@ -326,14 +375,26 @@ function flushJobs(seen?: CountMap) {
     flushIndex = -1
     queue.length = 0
 
-    flushPostFlushCbs(seen)
+    // post callbacks isolate their own errors and rethrow only the first one
+    // after all of them have run
+    try {
+      flushPostFlushCbs(seen)
+    } catch (err) {
+      if (firstError === undefined) firstError = err
+    }
 
     currentFlushPromise = null
     // If new jobs have been added to either queue, keep flushing
     if (queue.length || pendingPostFlushCbs.length) {
-      flushJobs(seen)
+      try {
+        flushJobs(seen)
+      } catch (err) {
+        if (firstError === undefined) firstError = err
+      }
     }
   }
+
+  if (firstError !== undefined) throw firstError
 }
 
 function checkRecursiveUpdates(seen: CountMap, fn: SchedulerJob) {
