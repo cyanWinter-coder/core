@@ -71,6 +71,15 @@ export interface Subscriber extends DebuggerOptions {
    */
   flags: EffectFlags
   /**
+   * Whether this subscriber is still allowed to subscribe to reactive deps.
+   * Effects become inactive when stopped; computeds stay active for their whole
+   * lifetime and leave this unset. Used by `Dep.track` to make sure a subscriber
+   * that is torn down (e.g. an effect stopped while it is running, or an effect
+   * created inside an already-stopped scope) can never (re)subscribe.
+   * @internal
+   */
+  active?: boolean
+  /**
    * @internal
    */
   next?: Subscriber
@@ -100,6 +109,15 @@ export class ReactiveEffect<T = any>
    */
   flags: EffectFlags = EffectFlags.ACTIVE | EffectFlags.TRACKING
   /**
+   * Counter identifying which run generation is current. It only advances when
+   * the effect is stopped (see `stop()`). A run captures the value at entry; if
+   * it is stopped before it finishes, the captured generation goes stale so the
+   * run's cleanup can tell it was aborted and discard the deps it collected.
+   * Re-entrant runs do not advance it, so they are never mistaken for an abort.
+   * @internal
+   */
+  generation = 0
+  /**
    * @internal
    */
   next?: Subscriber = undefined
@@ -128,6 +146,16 @@ export class ReactiveEffect<T = any>
         this.flags &= ~EffectFlags.ACTIVE
       }
     }
+  }
+
+  /**
+   * Whether the effect is still alive. Mirrors the `ACTIVE` flag so that
+   * `Dep.track` can guard against (re)subscribing an effect that has been
+   * stopped, including one stopped in the middle of its own run.
+   * @internal
+   */
+  get active(): boolean {
+    return !!(this.flags & EffectFlags.ACTIVE)
   }
 
   pause(): void {
@@ -167,6 +195,12 @@ export class ReactiveEffect<T = any>
       return this.fn()
     }
 
+    // Capture the current generation. `stop()` advances the generation, so if
+    // the effect is stopped while `fn()` is still executing the captured value
+    // goes stale and the cleanup below tears the aborted run's deps down. A
+    // legitimate re-entrant run does not change the generation, so it is left
+    // on the normal cleanup path.
+    const generation = this.generation
     this.flags |= EffectFlags.RUNNING
     cleanupEffect(this)
     prepareDeps(this)
@@ -184,7 +218,20 @@ export class ReactiveEffect<T = any>
             'this is likely a Vue internal bug.',
         )
       }
-      cleanupDeps(this)
+      if (
+        // stopped while this run was executing. Either the ACTIVE flag is gone
+        // or (defensively) the generation captured at entry has been
+        // invalidated by `stop()`: in both cases the run is aborted and every
+        // dependency it collected must be discarded rather than left behind as
+        // stale subscriptions. A re-entrant run changes neither, so it keeps
+        // the normal cleanup.
+        !(this.flags & EffectFlags.ACTIVE) ||
+        this.generation !== generation
+      ) {
+        teardownDeps(this)
+      } else {
+        cleanupDeps(this)
+      }
       activeSub = prevEffect
       shouldTrack = prevShouldTrack
       this.flags &= ~EffectFlags.RUNNING
@@ -193,6 +240,9 @@ export class ReactiveEffect<T = any>
 
   stop(): void {
     if (this.flags & EffectFlags.ACTIVE) {
+      // invalidate any run currently executing so its cleanup tears down
+      // whatever deps it collects instead of re-subscribing after the stop.
+      this.generation++
       for (let link = this.deps; link; link = link.nextDep) {
         removeSub(link)
       }
@@ -348,6 +398,26 @@ function cleanupDeps(sub: Subscriber) {
   // set the new head & tail
   sub.deps = head
   sub.depsTail = tail
+}
+
+/**
+ * Tear down every dependency link of a run that was aborted (the effect was
+ * stopped while it was executing, or a newer generation superseded it). Unlike
+ * `cleanupDeps`, this does not trust the version bookkeeping - the run never
+ * completed - and unsubscribes from all links unconditionally so the stopped
+ * effect cannot keep receiving notifications.
+ */
+function teardownDeps(sub: Subscriber) {
+  for (let link = sub.deps; link;) {
+    const next = link.nextDep
+    // restore the dep's active link before unlinking
+    link.dep.activeLink = link.prevActiveLink
+    link.prevActiveLink = undefined
+    removeSub(link)
+    removeDep(link)
+    link = next
+  }
+  sub.deps = sub.depsTail = undefined
 }
 
 function isDirty(sub: Subscriber): boolean {

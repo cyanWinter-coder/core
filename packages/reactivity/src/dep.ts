@@ -106,7 +106,15 @@ export class Dep {
   }
 
   track(debugInfo?: DebuggerEventExtraInfo): Link | undefined {
-    if (!activeSub || !shouldTrack || activeSub === this.computed) {
+    if (
+      !activeSub ||
+      !shouldTrack ||
+      activeSub === this.computed ||
+      // A subscriber that has been stopped (an effect torn down while running,
+      // or one created inside an already-stopped scope) must not be allowed to
+      // (re)subscribe. Computeds never set `active`, so they are unaffected.
+      activeSub.active === false
+    ) {
       return
     }
 

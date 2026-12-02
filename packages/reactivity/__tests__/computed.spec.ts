@@ -838,6 +838,48 @@ describe('reactivity/computed', () => {
     expect(spy).toHaveBeenCalledWith(3)
   })
 
+  it('tears down render effect subscriptions when unmounted mid computed refresh', async () => {
+    const a = ref(1)
+    const inner = computed(() => a.value * 10)
+    const outer = computed(() => inner.value + 1)
+    let renders = 0
+
+    const Child = defineComponent({
+      setup() {
+        return () => {
+          renders++
+          return h('div', outer.value)
+        }
+      },
+    })
+
+    const show = ref(true)
+    const App = defineComponent({
+      setup() {
+        return () => h(show.value ? Child : 'span')
+      },
+    })
+
+    const root = nodeOps.createElement('div')
+    render(h(App), root)
+    expect(serializeInner(root)).toBe('<div>11</div>')
+
+    // mutate a source and unmount in the same tick, then flush the batch
+    a.value = 2
+    show.value = false
+    await nextTick()
+    expect(serializeInner(root)).toBe('<span></span>')
+
+    // the unmounted render effect must never run again
+    expect(renders).toBe(1)
+    a.value = 5
+    await nextTick()
+    expect(renders).toBe(1)
+
+    // the computed chain still returns definite, fresh values afterwards
+    expect(outer.value).toBe(51)
+  })
+
   // case: radix-vue `useForwardExpose` sets a template ref during mount,
   // and checks for the element's closest form element in a computed.
   // the computed is expected to only evaluate after mount.

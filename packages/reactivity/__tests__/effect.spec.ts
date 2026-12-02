@@ -1,9 +1,11 @@
 import {
   type DebuggerEvent,
+  ReactiveEffect,
   type ReactiveEffectRunner,
   TrackOpTypes,
   TriggerOpTypes,
   effect,
+  effectScope,
   markRaw,
   reactive,
   readonly,
@@ -22,6 +24,7 @@ import {
   serializeInner,
 } from '@vue/runtime-test'
 import {
+  EffectFlags,
   endBatch,
   onEffectCleanup,
   pauseTracking,
@@ -1242,6 +1245,144 @@ describe('reactivity/effect', () => {
       expect(getSubCount(getDepFromReactive(toRaw(obj), 'b'))).toBe(1)
       expect(getDepFromReactive(toRaw(obj), 'c')).toBe(depC)
       expect(getSubCount(depC)).toBe(1)
+    })
+  })
+
+  describe('stopped while running (generation / active guard)', () => {
+    function subCount(dep: Dep | undefined): number {
+      let count = 0
+      for (let sub = dep?.subs; sub; sub = sub.prevSub) count++
+      return count
+    }
+
+    it('tears down deps collected during the run that stops it', () => {
+      const r = ref(0)
+      let runs = 0
+      let e: ReactiveEffect
+      e = new ReactiveEffect(() => {
+        runs++
+        // read a dep, then stop this effect before the run finishes
+        const v = r.value
+        if (runs === 1) e.stop()
+        return v
+      })
+      e.run()
+
+      expect(runs).toBe(1)
+      // nothing collected by the aborted run may survive as a subscription
+      expect(e.deps).toBeUndefined()
+      expect(getDepFromReactive(toRaw(r), 'value')).toBeUndefined()
+
+      r.value++
+      expect(runs).toBe(1)
+    })
+
+    it('does not re-subscribe to deps accessed after the in-run stop', () => {
+      const a = ref(0)
+      const b = ref(0)
+      let e: ReactiveEffect
+      e = new ReactiveEffect(() => {
+        const first = a.value
+        if (first === 0) e.stop()
+        // accessed only after stop(): must not create a subscription
+        return first + b.value
+      })
+      e.run()
+
+      expect(e.deps).toBeUndefined()
+      const depB = getDepFromReactive(toRaw(b), 'value')
+      // the post-stop access may still create the dep, but never subscribe
+      expect(subCount(depB)).toBe(0)
+
+      a.value++
+      b.value++
+    })
+
+    it('a stopped effect never receives a (dev) trigger notification', () => {
+      const r = ref(0)
+      const onTrigger = vi.fn()
+      let e: ReactiveEffect
+      e = new ReactiveEffect(() => r.value)
+      e.onTrigger = onTrigger
+      e.run()
+      e.stop()
+
+      r.value++
+      expect(onTrigger).not.toHaveBeenCalled()
+    })
+
+    it('keeps normal stop semantics: runner stays callable but untracked', () => {
+      const r = ref(0)
+      let dummy
+      const runner = effect(() => {
+        dummy = r.value
+      })
+      stop(runner)
+      r.value = 5
+      expect(dummy).toBe(0)
+      // manually running a stopped effect still works and stays untracked
+      runner()
+      expect(dummy).toBe(5)
+      r.value = 9
+      expect(dummy).toBe(5)
+    })
+
+    it('effect stopped via scope while reading a computed chain stays clean', () => {
+      const a = ref(1)
+      const inner = computed(() => a.value * 10)
+      const outer = computed(() => inner.value + 1)
+      const scope = effectScope()
+      let e!: ReactiveEffect
+      scope.run(() => {
+        e = new ReactiveEffect(() => {
+          const v = outer.value
+          e.stop()
+          return v
+        })
+        e.run()
+      })
+
+      expect(e.deps).toBeUndefined()
+      a.value = 2
+      // the computed chain itself must remain correct for live consumers
+      expect(outer.value).toBe(21)
+    })
+
+    it('nested computed only caches a definite result after an aborted chain', () => {
+      const a = ref(1)
+      const inner = computed(() => {
+        if (a.value === 2) throw new Error('boom')
+        return a.value * 10
+      })
+      const outer = computed(() => inner.value + 1)
+
+      expect(outer.value).toBe(11)
+      a.value = 2
+      expect(() => outer.value).toThrow('boom')
+
+      // recover: nothing definite was cached from the aborted evaluation
+      a.value = 3
+      expect(outer.value).toBe(31)
+      expect(outer.value).toBe(31)
+    })
+
+    it('re-entrant (self-triggering) effect keeps its subscriptions', () => {
+      const r = ref(0)
+      let runs = 0
+      const e = new ReactiveEffect(() => {
+        runs++
+        // synchronously re-enter while RUNNING (allowed for this effect)
+        if (runs < 3) r.value++
+        return r.value
+      })
+      e.flags |= EffectFlags.ALLOW_RECURSE
+      e.run()
+
+      // the re-entrant run must not be mistaken for an abort and torn down
+      expect(e.deps).toBeTruthy()
+      const runsBefore = runs
+      r.value = 10
+      expect(runs).toBeGreaterThan(runsBefore)
     })
   })
 
