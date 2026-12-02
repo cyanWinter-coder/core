@@ -43,6 +43,7 @@ import type { TeleportImpl, TeleportVNode } from './components/Teleport'
 import { isAsyncWrapper } from './apiAsyncComponent'
 import { isReactive } from '@vue/reactivity'
 import { updateHOCHostEl } from './componentRenderUtils'
+import { getComponentName } from './component'
 
 export type RootHydrateFunction = (
   vnode: VNode<Node, Element>,
@@ -63,6 +64,38 @@ const logMismatchError = () => {
   // this error should show up in production
   console.error('Hydration completed but contains mismatches.')
   hasLoggedMismatchError = true
+}
+
+// True for the whole lifetime of an app that started as SSR hydration. A lazy
+// hydration strategy or a resolved Suspense dep can hydrate a sub-tree in a
+// later tick, long after the root hydration walk returned. Mismatch recovery
+// gates on this flag so those nested re-entries are still allowed to recover,
+// while a purely client-mounted app (which never hydrates) leaves it false.
+let isHydrationApp = false
+
+/**
+ * Build the component path a mismatch happened in by walking the parent chain
+ * of the component owning the mismatched vnode. Walking at report time (rather
+ * than maintaining a synchronous stack) is required because async components
+ * and lazy hydration strategies hydrate their sub-tree in a later tick, long
+ * after the enclosing `hydrateNode()` call returned.
+ */
+function formatHydrationPath(
+  parentComponent: ComponentInternalInstance | null,
+): string {
+  const chain: ComponentInternalInstance[] = []
+  let current = parentComponent
+  while (current) {
+    chain.push(current)
+    current = current.parent
+  }
+  const names: string[] = []
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const raw = getComponentName(chain[i].type)
+    const name = raw ? `<${raw}>` : `<Anonymous>`
+    if (names[names.length - 1] !== name) names.push(name)
+  }
+  return names.length ? names.join(' > ') : `<Root>`
 }
 
 const isSVGContainer = (container: Element) =>
@@ -129,6 +162,9 @@ export function createHydrationFunctions(
       return
     }
 
+    // stays true for the app's lifetime: nested lazy/async hydration may run
+    // after this root walk returns and still needs mismatch recovery.
+    isHydrationApp = true
     hydrateNode(container.firstChild!, vnode, null, null, null)
     flushPostFlushCbs()
     container._vnode = vnode
@@ -182,16 +218,15 @@ export function createHydrationFunctions(
           }
         } else {
           if ((node as Text).data !== vnode.children) {
-            ;(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
-              warn(
-                `Hydration text mismatch in`,
-                node.parentNode,
-                `\n  - rendered on server: ${JSON.stringify(
-                  (node as Text).data,
-                )}` +
-                  `\n  - expected on client: ${JSON.stringify(vnode.children)}`,
-              )
-            logMismatchError()
+            reportMismatch(
+              `Hydration text mismatch in`,
+              node.parentNode,
+              parentComponent,
+              `\n  - rendered on server: ${JSON.stringify(
+                (node as Text).data,
+              )}` +
+                `\n  - expected on client: ${JSON.stringify(vnode.children)}`,
+            )
             ;(node as Text).data = vnode.children as string
           }
           nextNode = nextSibling(node)
@@ -336,6 +371,16 @@ export function createHydrationFunctions(
                   : createVNode(
                       node.nodeType === DOMNodeTypes.COMMENT ? VComment : 'div',
                     )
+              // The SSR `[` anchor of a fragment-rooted async component may be
+              // missing, so we only adopt its first node here. When there is
+              // at least one more adopted sibling, remember where the
+              // enclosing walk resumes: if the resolved client root is a
+              // fragment, mismatch recovery removes the whole adopted range
+              // rather than just the first node (which would orphan and later
+              // duplicate the remaining siblings).
+              if (nextNode) {
+                ;(vnode as any).__hydrationAdoptedEnd = nextNode
+              }
             }
             subTree.el = node
             vnode.component!.subTree = subTree
@@ -461,13 +506,12 @@ export function createHydrationFunctions(
           optimized,
         )
         if (next && !isMismatchAllowed(el, MismatchTypes.CHILDREN)) {
-          ;(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
-            warn(
-              `Hydration children mismatch on`,
-              el,
-              `\nServer rendered element contains more child nodes than client vdom.`,
-            )
-          logMismatchError()
+          reportMismatch(
+            `Hydration children mismatch on`,
+            el,
+            parentComponent,
+            `\nServer rendered element contains more child nodes than client vdom.`,
+          )
         }
         while (next) {
           // The SSRed DOM contains more nodes than it should. Remove them.
@@ -493,14 +537,13 @@ export function createHydrationFunctions(
           textContent !== clientText.replace(/\r\n|\r/g, '\n')
         ) {
           if (!isMismatchAllowed(el, MismatchTypes.TEXT)) {
-            ;(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
-              warn(
-                `Hydration text content mismatch on`,
-                el,
-                `\n  - rendered on server: ${textContent}` +
-                  `\n  - expected on client: ${clientText}`,
-              )
-            logMismatchError()
+            reportMismatch(
+              `Hydration text content mismatch on`,
+              el,
+              parentComponent,
+              `\n  - rendered on server: ${textContent}` +
+                `\n  - expected on client: ${clientText}`,
+            )
           }
           el.textContent = vnode.children as string
         }
@@ -523,7 +566,8 @@ export function createHydrationFunctions(
               ? 'mathml'
               : undefined
           for (const key in props) {
-            // check hydration mismatch
+            // check hydration mismatch. The warning (and one-shot production
+            // error) is emitted inside propHasMismatch via reportMismatch.
             if (
               (__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
               // #11189 skip if this node has directives that have created hooks
@@ -531,7 +575,7 @@ export function createHydrationFunctions(
               !(dirs && dirs.some(d => d.dir.created)) &&
               propHasMismatch(el, key, props[key], vnode, parentComponent)
             ) {
-              logMismatchError()
+              // no-op: propHasMismatch already reported the mismatch
             }
             if (
               (forcePatch &&
@@ -649,13 +693,12 @@ export function createHydrationFunctions(
         if (!hasCheckedMismatch) {
           hasCheckedMismatch = true
           if (!isMismatchAllowed(container, MismatchTypes.CHILDREN)) {
-            ;(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
-              warn(
-                `Hydration children mismatch on`,
-                container,
-                `\nServer rendered element contains fewer child nodes than client vdom.`,
-              )
-            logMismatchError()
+            reportMismatch(
+              `Hydration children mismatch on`,
+              container,
+              parentComponent,
+              `\nServer rendered element contains fewer child nodes than client vdom.`,
+            )
           }
         }
 
@@ -721,23 +764,84 @@ export function createHydrationFunctions(
     slotScopeIds: string[] | null,
     isFragment: boolean,
   ): Node | null => {
-    if (!isNodeMismatchAllowed(node, vnode)) {
-      ;(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__) &&
-        warn(
-          `Hydration node mismatch:\n- rendered on server:`,
-          node,
-          node.nodeType === DOMNodeTypes.TEXT
-            ? `(text)`
-            : isComment(node) && node.data === '['
-              ? `(start of fragment)`
-              : ``,
-          `\n- expected on client:`,
-          vnode.type,
-        )
-      logMismatchError()
+    // Recovery is only valid in an app that started as SSR hydration. A plain
+    // client mount never reaches hydrateNode, but the guard ensures a nested
+    // lazy/async pass that fires outside any hydration call stack still knows
+    // whether recovery is permitted, while non-hydrated apps never enter here.
+    if (!isHydrationApp) {
+      return nextSibling(node)
+    }
+    // A vnode that already went through mismatch recovery must never be
+    // "rectified" a second time: re-entrant hydration (lazy async components,
+    // Suspense re-resolution) can walk the same logical node twice, and a
+    // second pass would remove the freshly client-rendered replacement.
+    if ((vnode as any).__hydrationMismatchHandled) {
+      return nextSibling(node)
+    }
+    ;(vnode as any).__hydrationMismatchHandled = true
+
+    const allowed = isNodeMismatchAllowed(node, vnode)
+    if (!allowed) {
+      reportMismatch(
+        `Hydration node mismatch:\n- rendered on server:`,
+        node,
+        parentComponent,
+        node.nodeType === DOMNodeTypes.TEXT
+          ? `(text)`
+          : isComment(node) && node.data === '['
+            ? `(start of fragment)`
+            : ``,
+        `\n- expected on client:`,
+        vnode.type,
+      )
     }
 
     vnode.el = null
+
+    // Fragment-rooted async component whose SSR `[` start anchor was missing:
+    // it enters hydration through its first adopted node with no fragment
+    // markers. The component branch recorded the node the enclosing walk
+    // resumes from. When present, recover the whole adopted range instead of
+    // just the first node, which would orphan the remaining siblings and let
+    // the client fragment mount duplicate them.
+    const adoptedRangeEnd =
+      vnode.type === Fragment && parentComponent
+        ? ((parentComponent.vnode as any).__hydrationAdoptedEnd as Node | null)
+        : null
+
+    // only trust the recorded range end if it still sits in the same container
+    // as the failing node; a stale marker from a moved/unmounted subtree must
+    // not make the cleanup walk past the real parent.
+    const validAdoptedRange =
+      adoptedRangeEnd != null &&
+      parentNode(adoptedRangeEnd) === parentNode(node)
+
+    if (validAdoptedRange) {
+      // anchor past the last adopted node, captured while the range is intact
+      const anchor = nextSibling(adoptedRangeEnd as Node)
+      const container = parentNode(node)!
+      let cur: Node | null = node
+      while (cur && cur !== anchor) {
+        const n: Node | null = nextSibling(cur)
+        remove(cur)
+        cur = n
+      }
+      patch(
+        null,
+        vnode,
+        container,
+        anchor,
+        parentComponent,
+        parentSuspense,
+        getContainerType(container),
+        slotScopeIds,
+      )
+      if (parentComponent && parentComponent.vnode.el === node) {
+        parentComponent.vnode.el = vnode.el
+        updateHOCHostEl(parentComponent, vnode.el)
+      }
+      return anchor
+    }
 
     if (isFragment) {
       // remove excessive fragment nodes
@@ -945,10 +1049,10 @@ function propHasMismatch(
       `\n  You should fix the source of the mismatch.`
     if (__TEST__) {
       // during tests, log the full message in one single string for easier
-      // debugging.
-      warn(`${preSegment} ${el.tagName}${postSegment}`)
+      // debugging, and keep the leading tokens the test suite matches on.
+      reportMismatch(`${preSegment} ${el.tagName}${postSegment}`, el, instance)
     } else {
-      warn(preSegment, el, postSegment)
+      reportMismatch(preSegment, el, instance, postSegment)
     }
     return true
   }
@@ -1054,6 +1158,33 @@ const MismatchTypeString: Record<MismatchTypes, string> = {
   [MismatchTypes.STYLE]: 'style',
   [MismatchTypes.ATTRIBUTE]: 'attribute',
 } as const
+
+/**
+ * Emit a hydration mismatch warning annotated with the component path it
+ * occurred in. All mismatch call sites funnel through here so that:
+ * - the message always carries a locatable component path;
+ * - `logMismatchError()` (the production one-shot console.error) fires exactly
+ *   once for the whole hydration, regardless of how many mismatches occur.
+ */
+function reportMismatch(
+  message: string,
+  node: Node | null,
+  parentComponent: ComponentInternalInstance | null,
+  ...rest: unknown[]
+): void {
+  if (!(__DEV__ || __FEATURE_PROD_HYDRATION_MISMATCH_DETAILS__)) {
+    logMismatchError()
+    return
+  }
+  const path = formatHydrationPath(parentComponent)
+  if (__TEST__) {
+    // keep test assertions working: they match on the leading message tokens
+    warn(`${message} (at ${path})`, node, ...rest)
+  } else {
+    warn(message, node, ...rest, `\n  at ${path}`)
+  }
+  logMismatchError()
+}
 
 function isMismatchAllowed(
   el: Element | null,

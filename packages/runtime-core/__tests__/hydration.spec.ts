@@ -2529,6 +2529,48 @@ describe('SSR hydration', () => {
     }
   })
 
+  // a lazy hydration strategy fires after the root walk finished. The adopted
+  // SSR node is mismatched by the time it fires, so recovery must still run in
+  // that later tick and produce a single client-rendered node without crashing.
+  test('lazy hydration recovers a mismatch when the strategy fires', async () => {
+    let triggerHydration: () => void = () => {}
+    const AsyncComp = defineAsyncComponent({
+      loader: () =>
+        Promise.resolve(
+          defineComponent({
+            name: 'LazyWidget',
+            render: () => h('span', { id: 'lazy' }, 'client'),
+          }),
+        ),
+      hydrate: hydrate => {
+        triggerHydration = hydrate
+      },
+    })
+    const App = { render: () => h(AsyncComp) }
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    // server rendered a <div>, client renders a <span>
+    container.innerHTML = '<div id="lazy">server</div>'
+    createSSRApp(App).mount(container)
+    // let the async loader resolve and the strategy register the trigger
+    await new Promise(r => setTimeout(r))
+    // still showing the un-hydrated server node
+    expect(container.querySelector('#lazy')!.tagName).toBe('DIV')
+
+    triggerHydration()
+    await nextTick()
+
+    expect(`Hydration node mismatch`).toHaveBeenWarned()
+    expect(container.querySelectorAll('#lazy').length).toBe(1)
+    expect(container.querySelector('#lazy')!.tagName).toBe('SPAN')
+    expect(container.innerHTML).toBe('<span id="lazy">client</span>')
+    // the warning locates the mismatch inside the lazy component
+    const message = (console.warn as any).mock.calls
+      .map((args: any[]) => args[0])
+      .find((m: string) => m.includes('Hydration node mismatch'))
+    expect(message).toContain('LazyWidget')
+  })
+
   test('update async wrapper before resolve', async () => {
     const Comp = {
       render() {
@@ -3686,6 +3728,42 @@ describe('SSR hydration', () => {
       expect(`Hydration node mismatch`).toHaveBeenWarnedTimes(2)
     })
 
+    test('mismatch warning is located to the component path', () => {
+      const Inner = defineComponent({
+        name: 'InnerCard',
+        render: () => h('div', 'client'),
+      })
+      const Page = defineComponent({
+        name: 'UserPage',
+        render: () => h('section', h(Inner)),
+      })
+      const Root = defineComponent({
+        name: 'Root',
+        render: () => h(Page),
+      })
+      const container = document.createElement('div')
+      container.innerHTML = '<section><span>server</span></section>'
+      createSSRApp(Root).mount(container)
+
+      expect(`Hydration node mismatch`).toHaveBeenWarned()
+      const message = (console.warn as any).mock.calls
+        .map((args: any[]) => args[0])
+        .find((m: string) => m.includes('Hydration node mismatch'))
+      expect(message).toContain('at <Root> > <UserPage> > <InnerCard>')
+    })
+
+    test('recoverable node mismatch is rectified only once', () => {
+      const { container } = mountWithHydration(
+        `<div><span>foo</span><span>bar</span></div>`,
+        () => h('div', [h('div', 'foo'), h('p', 'bar')]),
+      )
+      // each mismatched node is replaced by exactly one client-rendered node
+      expect(container.innerHTML).toBe('<div><div>foo</div><p>bar</p></div>')
+      expect(container.querySelectorAll('div').length).toBe(2)
+      expect(container.querySelectorAll('p').length).toBe(1)
+      expect(`Hydration node mismatch`).toHaveBeenWarnedTimes(2)
+    })
+
     test('fragment mismatch removal', () => {
       const { container } = mountWithHydration(
         `<div><!--[--><div>foo</div><div>bar</div><!--]--></div>`,
@@ -4226,6 +4304,73 @@ describe('SSR hydration', () => {
     release()
     await new Promise(r => setTimeout(r))
     expect(container.innerHTML).toBe('<div><article>B</article></div>')
+  })
+
+  // a fragment-rooted async component whose SSR `[` / `]` anchors are missing
+  // adopts its first node with no fragment markers. On resolve, its fragment
+  // subtree hits a node mismatch; recovery must remove the whole adopted range
+  // and client-render the fragment once, without orphaning or duplicating nodes
+  test('async fragment root with missing SSR anchors recovers without duplicates', async () => {
+    const held: Record<string, Promise<void>> = {}
+    const releaseRec: Record<string, () => void> = {}
+    const gate = () =>
+      (held.default ||= new Promise<void>(r => (releaseRec.default = r)))
+
+    const makeApp = () => {
+      const count = ref(0)
+      const AsyncChild = defineComponent({
+        async setup() {
+          await gate()
+          return () =>
+            h(Fragment, [
+              h('span', { id: 'frag-a' }, 'a' + count.value),
+              h('span', { id: 'frag-b' }, 'b' + count.value),
+            ])
+        },
+      })
+      return {
+        App: defineComponent({
+          render: () => h(Suspense, () => h(AsyncChild)),
+        }),
+        count,
+      }
+    }
+
+    // server side renders with an already-resolved gate
+    const serverGateApp = defineComponent({
+      async setup() {
+        await Promise.resolve()
+        const n = ref(0)
+        return () =>
+          h(Fragment, [
+            h('span', { id: 'frag-a' }, 'a' + n.value),
+            h('span', { id: 'frag-b' }, 'b' + n.value),
+          ])
+      },
+    })
+    const ssrHtml = (await renderToString(createSSRApp(serverGateApp)))
+      .replace('<!--[-->', '')
+      .replace('<!--]-->', '')
+
+    const { App, count } = makeApp()
+    const container = document.createElement('div')
+    container.innerHTML = ssrHtml
+    createSSRApp(App).mount(container)
+    await nextTick()
+
+    releaseRec.default()
+    await new Promise(r => setTimeout(r))
+    await nextTick()
+
+    expect(`Hydration node mismatch`).toHaveBeenWarned()
+    expect(container.querySelectorAll('#frag-a').length).toBe(1)
+    expect(container.querySelectorAll('#frag-b').length).toBe(1)
+
+    // a subsequent update must patch the recovered nodes, not crash
+    count.value = 1
+    await nextTick()
+    expect(container.querySelector('#frag-a')!.textContent).toBe('a1')
+    expect(container.querySelector('#frag-b')!.textContent).toBe('b1')
   })
 
   describe('data-allow-mismatch', () => {
