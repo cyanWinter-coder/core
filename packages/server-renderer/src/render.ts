@@ -47,6 +47,53 @@ export type SSRBufferItem = string | SSRBuffer | Promise<SSRBuffer>
 export type PushFn = (item: SSRBufferItem) => void
 export type Props = Record<string, unknown>
 
+/**
+ * Lifecycle of a single SSR render, shared by the render context and the
+ * stream that consumes its output.
+ *
+ * The stream binds its disconnect/close/cancel signals to this lifecycle.
+ * Once aborted, the buffer unroll stops at the next segment boundary so a
+ * disconnected client no longer drives fragment production; the render
+ * pipeline still settles in-flight buffers and stops watchers via the
+ * failure cleanup path.
+ *
+ * @internal
+ */
+export interface SSRRenderLifecycle {
+  /** Whether the render was aborted before it settled (client disconnect). */
+  readonly aborted: boolean
+  /** Whether the render pipeline has reached its terminal state. */
+  readonly finished: boolean
+  /** Abort the render. Idempotent and a no-op once the render finished. */
+  abort(): void
+  /** Mark the render as settled (success or failure). */
+  finish(): void
+}
+
+export function createRenderLifecycle(): SSRRenderLifecycle {
+  let aborted = false
+  let finished = false
+  return {
+    get aborted() {
+      return aborted
+    },
+    get finished() {
+      return finished
+    },
+    abort() {
+      if (aborted || finished) return
+      aborted = true
+    },
+    finish() {
+      finished = true
+    },
+  }
+}
+
+export function ensureRenderLifecycle(context: SSRContext): SSRRenderLifecycle {
+  return (context.__lifecycle ||= createRenderLifecycle())
+}
+
 export type SSRContext = {
   [key: string]: any
   teleports?: Record<string, string>
@@ -58,6 +105,11 @@ export type SSRContext = {
    * @internal
    */
   __watcherHandles?: (() => void)[]
+  /**
+   * Stream/render lifecycle bound by the stream entry.
+   * @internal
+   */
+  __lifecycle?: SSRRenderLifecycle
 }
 
 // Each component has a buffer array.

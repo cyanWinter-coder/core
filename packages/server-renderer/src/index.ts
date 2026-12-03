@@ -2,7 +2,7 @@ import { initDirectivesForSSR } from '@vue/runtime-dom'
 initDirectivesForSSR()
 
 // public
-export type { SSRContext } from './render'
+export type { SSRContext, SSRRenderLifecycle } from './render'
 export { renderToString } from './renderToString'
 export {
   renderToSimpleStream,
