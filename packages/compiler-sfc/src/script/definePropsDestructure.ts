@@ -4,12 +4,14 @@ import type {
   Identifier,
   Node,
   ObjectPattern,
+  Pattern,
   Program,
   StaticBlock,
   SwitchCase,
   VariableDeclaration,
 } from '@babel/types'
 import { walk } from 'estree-walker'
+import MagicString from 'magic-string'
 import {
   BindingTypes,
   TS_NODE_TYPES,
@@ -26,6 +28,250 @@ import { isCallOf, resolveObjectKey } from './utils'
 import type { ScriptCompileContext } from './context'
 import { DEFINE_PROPS } from './defineProps'
 import { DEFINE_MODEL } from './defineModel'
+
+/**
+ * Render the structural path of a nested destructuring pattern, e.g.
+ * `b` for `{ b }`, `b.c` for `{ b: { c } }` and `[0]` for `[b]`.
+ */
+function renderPatternPath(node: Node): string {
+  if (node.type === 'Identifier') {
+    return node.name
+  }
+  if (node.type === 'ObjectPattern') {
+    return node.properties
+      .map(prop => {
+        if (prop.type === 'RestElement') {
+          return `...${(prop.argument as Identifier).name}`
+        }
+        const key = resolveObjectKey(prop.key, prop.computed) ?? '?'
+        const value =
+          prop.value.type === 'AssignmentPattern' ? prop.value.left : prop.value
+        return value.type === 'Identifier'
+          ? key
+          : `${key}.${renderPatternPath(value)}`
+      })
+      .join(', ')
+  }
+  if (node.type === 'ArrayPattern') {
+    return node.elements
+      .map((el, i) => {
+        if (!el) return ''
+        const target = el.type === 'AssignmentPattern' ? el.left : el
+        return target.type === 'Identifier'
+          ? `[${i}]`
+          : `[${i}].${renderPatternPath(target)}`
+      })
+      .join('')
+  }
+  return ''
+}
+
+/**
+ * Build the full property path of an unsupported nested destructure,
+ * prefixed with the top-level prop key, e.g. `a.b` / `foo[0]`.
+ */
+function getNestedDestructurePath(propKey: string, node: Node): string {
+  const target = node.type === 'AssignmentPattern' ? node.left : node
+  const suffix = renderPatternPath(target)
+  if (!suffix) return propKey
+  return /^\[/.test(suffix) ? `${propKey}${suffix}` : `${propKey}.${suffix}`
+}
+
+/**
+ * Collect the leaf binding paths of a runtime destructuring pattern,
+ * e.g. `{ foo, bar: { baz } }` -> `['foo', 'bar.baz']`.
+ */
+function collectPatternPaths(pattern: Pattern): string[] {
+  const paths: string[] = []
+  const visit = (node: Node, prefix: string) => {
+    if (node.type === 'Identifier') {
+      paths.push(prefix || node.name)
+    } else if (node.type === 'ObjectPattern') {
+      for (const prop of node.properties) {
+        if (prop.type === 'RestElement') {
+          paths.push(
+            `${prefix ? `${prefix}.` : ''}...${(prop.argument as Identifier).name}`,
+          )
+        } else {
+          const key = resolveObjectKey(prop.key, prop.computed) ?? '?'
+          const value =
+            prop.value.type === 'AssignmentPattern'
+              ? prop.value.left
+              : prop.value
+          visit(value, prefix ? `${prefix}.${key}` : key)
+        }
+      }
+    } else if (node.type === 'ArrayPattern') {
+      node.elements.forEach((el, i) => {
+        if (!el) return
+        const target = el.type === 'AssignmentPattern' ? el.left : el
+        visit(target, `${prefix}[${i}]`)
+      })
+    }
+  }
+  visit(pattern, '')
+  return paths
+}
+
+/**
+ * Detect `const { ... } = props` at the top level of `<script setup>`
+ * where `props` is the direct result of a `defineProps()` call. Such
+ * runtime destructuring is not compiled by the props destructure
+ * transform and would lose reactivity, so report the destructured paths
+ * at compile time instead of emitting silent code.
+ */
+export function checkRuntimePropsDestructure(ctx: ScriptCompileContext): void {
+  if (ctx.options.propsDestructure === false) {
+    return
+  }
+
+  const body = ctx.scriptSetupAst!.body
+  const propsResultVars = new Set<string>()
+
+  const collectPropsResultVars = (
+    declarations: VariableDeclaration['declarations'],
+  ) => {
+    for (const decl of declarations) {
+      const init = decl.init && unwrapTSNode(decl.init)
+      if (
+        init &&
+        init.type === 'CallExpression' &&
+        isCallOf(init, DEFINE_PROPS) &&
+        decl.id.type === 'Identifier'
+      ) {
+        propsResultVars.add(decl.id.name)
+      }
+    }
+  }
+
+  for (const stmt of body) {
+    if (stmt.type === 'VariableDeclaration' && !stmt.declare) {
+      collectPropsResultVars(stmt.declarations)
+    } else if (
+      stmt.type === 'ExportNamedDeclaration' &&
+      stmt.declaration &&
+      stmt.declaration.type === 'VariableDeclaration' &&
+      !stmt.declaration.declare
+    ) {
+      collectPropsResultVars(stmt.declaration.declarations)
+    }
+  }
+  if (!propsResultVars.size) return
+
+  const checkDeclaration = (
+    decl: VariableDeclaration['declarations'][number],
+  ) => {
+    if (decl.id.type !== 'ObjectPattern' && decl.id.type !== 'ArrayPattern') {
+      return
+    }
+    const init = decl.init && unwrapTSNode(decl.init)
+    if (init && init.type === 'Identifier' && propsResultVars.has(init.name)) {
+      const paths = collectPatternPaths(decl.id)
+      ctx.error(
+        `Directly destructuring the return value of ${DEFINE_PROPS}() ` +
+          `at runtime is not supported in <script setup>: the ` +
+          `destructured bindings are plain values and lose reactivity. ` +
+          `Use the compile-time destructure form ` +
+          `\`const { ... } = ${DEFINE_PROPS}()\` instead.` +
+          (paths.length
+            ? ` Unsupported runtime destructuring path${
+                paths.length > 1 ? 's' : ''
+              }: ${paths.join(', ')}.`
+            : ''),
+        decl.id,
+      )
+    }
+  }
+
+  for (const stmt of body) {
+    if (stmt.type === 'VariableDeclaration' && !stmt.declare) {
+      stmt.declarations.forEach(checkDeclaration)
+    } else if (
+      stmt.type === 'ExportNamedDeclaration' &&
+      stmt.declaration &&
+      stmt.declaration.type === 'VariableDeclaration' &&
+      !stmt.declaration.declare
+    ) {
+      stmt.declaration.declarations.forEach(checkDeclaration)
+    }
+  }
+}
+
+/**
+ * Resolve references to sibling destructured props inside the default
+ * expression of a destructured prop. The default is codegen'd as a
+ * `(props) => ...` factory, so sibling-prop references are rewritten to
+ * `props["<public key>"]`. Only the outermost expression scope is
+ * resolved: nested functions/classes keep their own scope.
+ *
+ * Returns the rewritten expression source and whether any reference was
+ * rewritten.
+ */
+export function resolveDestructuredDefault(
+  ctx: ScriptCompileContext,
+  key: string,
+): { code: string; referencesProps: boolean } | undefined {
+  const defaultNode = ctx.propsDestructuredBindings[key]?.default
+  if (!defaultNode) return undefined
+
+  const localToPublic: Record<string, string> = Object.create(null)
+  for (const publicKey in ctx.propsDestructuredBindings) {
+    localToPublic[ctx.propsDestructuredBindings[publicKey].local] = publicKey
+  }
+
+  const original = ctx.getString(defaultNode)
+  const ms = new MagicString(original)
+  const parentStack: Node[] = []
+  let referencesProps = false
+  // Depth of nested function/class scopes and TS type-only subtrees. Only
+  // references in the default expression's outermost scope are rewritten
+  // into the `(props) => ...` factory.
+  let nestedScopeDepth = 0
+  let typeScopeDepth = 0
+
+  walk(defaultNode, {
+    enter(node: Node, parent: Node | null) {
+      if (parent) parentStack.push(parent)
+
+      if (isFunctionType(node) || node.type === 'ClassExpression') {
+        nestedScopeDepth++
+      }
+      if (node.type.startsWith('TS') && !TS_NODE_TYPES.includes(node.type)) {
+        typeScopeDepth++
+      }
+
+      if (
+        node.type === 'Identifier' &&
+        nestedScopeDepth === 0 &&
+        typeScopeDepth === 0
+      ) {
+        const publicKey = localToPublic[node.name]
+        if (publicKey && isReferencedIdentifier(node, parent, parentStack)) {
+          const start = node.start! - defaultNode.start!
+          const end = node.end! - defaultNode.start!
+          if (isStaticProperty(parent!) && parent.shorthand) {
+            // { foo } -> { foo: props["key"] }
+            ms.appendRight(end, `: props[${JSON.stringify(publicKey)}]`)
+          } else {
+            ms.overwrite(start, end, `props[${JSON.stringify(publicKey)}]`)
+          }
+          referencesProps = true
+        }
+      }
+    },
+    leave(node: Node, parent: Node | null) {
+      if (isFunctionType(node) || node.type === 'ClassExpression') {
+        nestedScopeDepth--
+      }
+      if (node.type.startsWith('TS') && !TS_NODE_TYPES.includes(node.type)) {
+        typeScopeDepth--
+      }
+      if (parent) parentStack.pop()
+    },
+  })
+
+  return { code: ms.toString(), referencesProps }
+}
 
 export function processPropsDestructure(
   ctx: ScriptCompileContext,
@@ -68,7 +314,9 @@ export function processPropsDestructure(
         const { left, right } = prop.value
         if (left.type !== 'Identifier') {
           ctx.error(
-            `${DEFINE_PROPS}() destructure does not support nested patterns.`,
+            `${DEFINE_PROPS}() destructure does not support nested patterns.` +
+              ` Unsupported nested destructuring path: ` +
+              `"${getNestedDestructurePath(propKey, left)}".`,
             left,
           )
         }
@@ -78,7 +326,9 @@ export function processPropsDestructure(
         registerBinding(propKey, prop.value.name)
       } else {
         ctx.error(
-          `${DEFINE_PROPS}() destructure does not support nested patterns.`,
+          `${DEFINE_PROPS}() destructure does not support nested patterns.` +
+            ` Unsupported nested destructuring path: ` +
+            `"${getNestedDestructurePath(propKey, prop.value)}".`,
           prop.value,
         )
       }
@@ -114,12 +364,24 @@ export function transformDestructuredProps(
   const parentStack: Node[] = []
   const propsLocalToPublicMap: Record<string, string> = Object.create(null)
   const modelOptionNodes = new Set<Node>()
+  // Nodes inside destructured prop default expressions. Defaults are
+  // compiled into the props declaration by genDestructuredDefaultValue
+  // and resolved with their own scope, so the body transform must not
+  // rewrite identifiers within them.
+  const defaultSubtreeNodes = new WeakSet<Node>()
   let currentModelOption: Node | null = null
 
   for (const key in ctx.propsDestructuredBindings) {
-    const { local } = ctx.propsDestructuredBindings[key]
+    const { local, default: defaultValue } = ctx.propsDestructuredBindings[key]
     rootScope[local] = true
     propsLocalToPublicMap[local] = key
+    if (defaultValue) {
+      walk(defaultValue, {
+        enter(node: Node) {
+          defaultSubtreeNodes.add(node)
+        },
+      })
+    }
   }
 
   for (const { runtimeOptionNodes } of Object.values(ctx.modelDecls)) {
@@ -400,7 +662,8 @@ export function transformDestructuredProps(
       if (node.type === 'Identifier') {
         if (
           isReferencedIdentifier(node, parent!, parentStack) &&
-          !excludedIds.has(node)
+          !excludedIds.has(node) &&
+          !defaultSubtreeNodes.has(node)
         ) {
           if (currentScope[node.name]) {
             rewriteId(node, parent!, parentStack)

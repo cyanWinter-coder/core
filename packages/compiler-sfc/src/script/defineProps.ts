@@ -24,7 +24,10 @@ import {
 } from './utils'
 import { genModelProps } from './defineModel'
 import { getObjectOrArrayExpressionKeys } from './analyzeScriptBindings'
-import { processPropsDestructure } from './definePropsDestructure'
+import {
+  processPropsDestructure,
+  resolveDestructuredDefault,
+} from './definePropsDestructure'
 
 export const DEFINE_PROPS = 'defineProps'
 export const WITH_DEFAULTS = 'withDefaults'
@@ -355,18 +358,42 @@ function genDestructuredDefaultValue(
       }
     }
 
+    // A default expression that references another destructured prop
+    // (e.g. `const { foo, bar = foo } = defineProps(...)`) must be
+    // generated as a props factory so the reference resolves to the
+    // sibling prop instead of a non-existent module-scope binding.
+    const resolved = resolveDestructuredDefault(
+      ctx as ScriptCompileContext,
+      key,
+    )
+    if (resolved?.referencesProps) {
+      return {
+        valueString: `(props) => (${resolved.code})`,
+        needSkipFactory: false,
+      }
+    }
+
+    // A sole `Function` type uses the default value as-is (the runtime
+    // does not invoke it as a factory). When `Function` is only part of
+    // a union, a function/identifier default must still carry
+    // `skipFactory` because the runtime check `opt.type !== Function`
+    // does not hold for an array of types.
+    const isFunctionOnly =
+      !!inferredType &&
+      inferredType.length === 1 &&
+      inferredType[0] === 'Function'
+
     // If the default value is a function or is an identifier referencing
     // external value, skip factory wrap. This is needed when using
     // destructure w/ runtime declaration since we cannot safely infer
     // whether the expected runtime prop type is `Function`.
     const needSkipFactory =
-      !inferredType &&
+      (!inferredType ||
+        (!isFunctionOnly && inferredType.includes('Function'))) &&
       (isFunctionType(unwrapped) || unwrapped.type === 'Identifier')
 
     const needFactoryWrap =
-      !needSkipFactory &&
-      !isLiteralNode(unwrapped) &&
-      !inferredType?.includes('Function')
+      !needSkipFactory && !isLiteralNode(unwrapped) && !isFunctionOnly
 
     return {
       valueString: needFactoryWrap ? `() => (${value})` : value,

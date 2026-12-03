@@ -1,0 +1,147 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`sfc reactive props destructure scope stability > keeps aliased binding metadata stable against a same-named type import 1`] = `
+"import { defineComponent as _defineComponent } from 'vue'
+import { toDisplayString as _toDisplayString } from "vue"
+
+import type { Foo } from './types'
+      
+export default /*@__PURE__*/_defineComponent({
+  props: {
+    bar: { type: String, required: false }
+  },
+  setup(__props: any) {
+
+      
+      
+return (_ctx: any,_cache: any) => {
+  return _toDisplayString(__props.bar)
+}
+}
+
+})"
+`;
+
+exports[`sfc reactive props destructure scope stability > keeps binding metadata stable against a same-named normal <script> binding 1`] = `
+"import { toDisplayString as _toDisplayString } from "vue"
+
+
+      const foo = 1
+      const __default__ = {}
+      
+export default /*@__PURE__*/Object.assign(__default__, {
+  props: ['foo'],
+  setup(__props) {
+
+      
+      
+return (_ctx, _cache) => {
+  return _toDisplayString(__props.foo)
+}
+}
+
+})"
+`;
+
+exports[`sfc reactive props destructure scope stability > resolves aliased sibling references to the public prop key 1`] = `
+"import { defineComponent as _defineComponent } from 'vue'
+import { toDisplayString as _toDisplayString } from "vue"
+
+
+export default /*@__PURE__*/_defineComponent({
+  props: {
+    foo: { type: Number, required: true },
+    bar: { type: Number, required: false, default: (props) => (props["foo"]) }
+  },
+  setup(__props: any) {
+
+      
+      console.log(__props.bar, __props.foo)
+      
+return (_ctx: any,_cache: any) => {
+  return _toDisplayString(__props.bar) + " " + _toDisplayString(__props.foo)
+}
+}
+
+})"
+`;
+
+exports[`sfc reactive props destructure scope stability > resolves references to sibling props in runtime-declaration defaults 1`] = `
+"import { mergeDefaults as _mergeDefaults } from 'vue'
+
+const _sfc_ = {
+  props: /*@__PURE__*/_mergeDefaults(['foo', 'bar', 'baz', 'obj'], {
+  bar: (props) => (props["foo"]),
+  baz: (props) => (props["foo"] + 1),
+  obj: (props) => ({ x: props["foo"] })
+}),
+  setup(__props, { expose: __expose }) {
+  __expose();
+
+      
+      console.log(__props.bar, __props.baz, __props.obj)
+      
+return {  }
+}
+
+}"
+`;
+
+exports[`sfc reactive props destructure scope stability > resolves sibling references through TS assertions and arrays 1`] = `
+"import { defineComponent as _defineComponent } from 'vue'
+
+export default /*@__PURE__*/_defineComponent({
+  props: {
+    foo: { type: Number, required: true },
+    bar: { type: Number, required: false, default: (props) => (props["foo"] as number) },
+    baz: { type: Array, required: false, default: (props) => ([props["foo"]]) }
+  },
+  setup(__props: any, { expose: __expose }) {
+  __expose();
+
+      
+      
+return {  }
+}
+
+})"
+`;
+
+exports[`sfc reactive props destructure scope stability > rewrites shorthand object defaults to explicit prop access 1`] = `
+"import { mergeDefaults as _mergeDefaults } from 'vue'
+
+export default {
+  props: /*@__PURE__*/_mergeDefaults(['foo', 'bar'], {
+  bar: (props) => ({ foo: props["foo"] })
+}),
+  setup(__props, { expose: __expose }) {
+  __expose();
+
+      
+      
+return {  }
+}
+
+}"
+`;
+
+exports[`sfc reactive props destructure scope stability > skips factory for function defaults in a Function union (#16104) 1`] = `
+"import { defineComponent as _defineComponent } from 'vue'
+import { fallback } from './utils'
+      
+export default /*@__PURE__*/_defineComponent({
+  props: {
+    foo: { type: [Function, String], required: false, default: () => 1, skipFactory: true },
+    bar: { type: [Function, null], required: false, default: fallback, skipFactory: true },
+    baz: { type: [Function, Object], required: false, default: () => ({}) },
+    qux: { type: [Function, String], required: false, default: 'qux' }
+  },
+  setup(__props: any) {
+
+      
+      
+return () => {}
+}
+
+})"
+`;

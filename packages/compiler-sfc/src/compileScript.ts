@@ -39,7 +39,10 @@ import {
   compileTemplate,
 } from './compileTemplate'
 import { warnOnce } from './warn'
-import { transformDestructuredProps } from './script/definePropsDestructure'
+import {
+  checkRuntimePropsDestructure,
+  transformDestructuredProps,
+} from './script/definePropsDestructure'
 import { ScriptCompileContext } from './script/context'
 import {
   DEFINE_PROPS,
@@ -708,6 +711,7 @@ export function compileScript(
   }
 
   // 3 props destructure transform
+  checkRuntimePropsDestructure(ctx)
   if (ctx.propsDestructureDecl) {
     transformDestructuredProps(ctx, vueImportAliases)
   }
@@ -765,6 +769,22 @@ export function compileScript(
   }
   for (const key in setupBindings) {
     ctx.bindingMetadata[key] = setupBindings[key]
+  }
+
+  // Stabilize props destructured bindings: they always refer to the
+  // corresponding props in <script setup> scope. Re-assert their binding
+  // types after the merges above so a same-named binding from a normal
+  // <script> block (or an import) cannot make the template binding
+  // analysis drift, which would otherwise generate references to the
+  // stale outer binding (e.g. after HMR recompiles).
+  for (const publicKey in ctx.propsDestructuredBindings) {
+    const { local } = ctx.propsDestructuredBindings[publicKey]
+    ctx.bindingMetadata[local] =
+      local === publicKey ? BindingTypes.PROPS : BindingTypes.PROPS_ALIASED
+    if (local !== publicKey) {
+      ;(ctx.bindingMetadata.__propsAliases ||
+        (ctx.bindingMetadata.__propsAliases = {}))[local] = publicKey
+    }
   }
 
   // #11265, https://github.com/vitejs/rolldown-vite/issues/432
